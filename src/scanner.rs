@@ -79,12 +79,8 @@ const FILE_SHARE_ALL: u32 = 7;
 
 /// Returns the filesystem name (e.g. "NTFS", "FAT32") for a given path's root volume
 pub fn get_volume_fs_name(path: &str) -> Option<String> {
-    // Extract root like "C:\"
-    let root = if path.len() >= 2 && path.as_bytes()[1] == b':' {
-        format!("{}\\", &path[..2])
-    } else {
-        return None;
-    };
+    let drive = drive_key(path)?;
+    let root = format!("{}:\\", drive);
     let root_w = to_wide(&root);
     let mut fs_name = vec![0u16; 64];
     let result = unsafe {

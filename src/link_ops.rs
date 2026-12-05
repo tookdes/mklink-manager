@@ -438,9 +438,12 @@ pub fn read_reparse_target(path: &str) -> io::Result<(String, LinkType)> {
         let path_end = path_start
             .checked_add(sub_length)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid reparse length"))?;
-        let bytes = buffer.get(path_start..path_end).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "Reparse target is out of bounds")
-        })?;
+        let bytes = buffer
+            .get(..used)
+            .and_then(|valid| valid.get(path_start..path_end))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Reparse target is out of bounds")
+            })?;
         let wchars: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))

@@ -1422,13 +1422,18 @@ fn entry_status(entry: &store::LinkEntry) -> &'static str {
     }
 }
 
-fn insert_manage_row(c: &Controls, index: usize, entry: &store::LinkEntry) {
+fn insert_manage_row_with_status(
+    c: &Controls,
+    index: usize,
+    entry: &store::LinkEntry,
+    status: &str,
+) {
     let type_name = entry.parsed_link_type().map(|t| t.display_name()).unwrap_or("未知");
     let values = [
         entry.link_path.clone(),
         entry.target_path.clone(),
         type_name.to_string(),
-        entry_status(entry).to_string(),
+        status.to_string(),
         entry.note.clone(),
         entry.created_at.clone(),
     ];
@@ -1440,6 +1445,11 @@ fn insert_manage_row(c: &Controls, index: usize, entry: &store::LinkEntry) {
             image: None,
         });
     }
+}
+
+fn insert_manage_row(c: &Controls, index: usize, entry: &store::LinkEntry) {
+    let status = entry_status(entry);
+    insert_manage_row_with_status(c, index, entry, status);
 }
 
 fn on_refresh_manage(c: &Controls) {
@@ -1641,13 +1651,17 @@ fn on_manage_sort(c: &Controls, col: usize) {
         Ok(s) => s,
         Err(_) => return,
     };
-    let mut entries: Vec<_> = store_data.link.iter().collect();
-    entries.sort_by(|a, b| {
+    let mut entries: Vec<_> = store_data
+        .link
+        .iter()
+        .map(|entry| (entry, entry_status(entry)))
+        .collect();
+    entries.sort_by(|(a, a_status), (b, b_status)| {
         let cmp = match col {
             0 => a.link_path.to_lowercase().cmp(&b.link_path.to_lowercase()),
             1 => a.target_path.to_lowercase().cmp(&b.target_path.to_lowercase()),
             2 => a.link_type.cmp(&b.link_type),
-            3 => entry_status(a).cmp(entry_status(b)),
+            3 => a_status.cmp(b_status),
             4 => a.note.to_lowercase().cmp(&b.note.to_lowercase()),
             5 => a.created_at.cmp(&b.created_at),
             _ => std::cmp::Ordering::Equal,
@@ -1656,8 +1670,8 @@ fn on_manage_sort(c: &Controls, col: usize) {
     });
 
     c.list_manage.clear();
-    for (i, entry) in entries.into_iter().enumerate() {
-        insert_manage_row(c, i, entry);
+    for (i, (entry, status)) in entries.into_iter().enumerate() {
+        insert_manage_row_with_status(c, i, entry, status);
     }
 }
 
