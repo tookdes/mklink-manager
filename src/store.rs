@@ -53,6 +53,16 @@ fn store_file() -> PathBuf {
     store_path().join("links.toml")
 }
 
+fn path_key(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    let trimmed = if normalized.len() > 3 {
+        normalized.trim_end_matches('\\')
+    } else {
+        normalized.as_str()
+    };
+    trimmed.to_lowercase()
+}
+
 pub fn load() -> io::Result<LinkStore> {
     let path = store_file();
     if !path.exists() {
@@ -79,20 +89,24 @@ pub fn save(store: &LinkStore) -> io::Result<()> {
 
     let header = "# mklink-manager 链接映射文件\n\
                   # 自动生成 - 可手动编辑\n\n";
-    fs::write(store_file(), format!("{}{}", header, content))
+    let final_path = store_file();
+    let temp_path = final_path.with_extension("toml.tmp");
+    fs::write(&temp_path, format!("{}{}", header, content))?;
+    fs::rename(&temp_path, &final_path)
 }
 
 pub fn add_entry(entry: LinkEntry) -> io::Result<()> {
     let mut store = load()?;
-    // Avoid duplicates by link_path
-    store.link.retain(|e| e.link_path != entry.link_path);
+    let key = path_key(&entry.link_path);
+    store.link.retain(|e| path_key(&e.link_path) != key);
     store.link.push(entry);
     save(&store)
 }
 
 pub fn remove_entry(link_path: &str) -> io::Result<()> {
     let mut store = load()?;
-    store.link.retain(|e| e.link_path != link_path);
+    let key = path_key(link_path);
+    store.link.retain(|e| path_key(&e.link_path) != key);
     save(&store)
 }
 
@@ -100,7 +114,8 @@ pub fn merge_scan_results(results: &[crate::scanner::ScanResult]) -> io::Result<
     let mut store = load()?;
     let mut added = 0usize;
     for r in results {
-        if !store.link.iter().any(|e| e.link_path == r.link_path) {
+        let key = path_key(&r.link_path);
+        if !store.link.iter().any(|e| path_key(&e.link_path) == key) {
             store.link.push(LinkEntry {
                 link_path: r.link_path.clone(),
                 target_path: r.target_path.clone(),

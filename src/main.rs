@@ -7,6 +7,7 @@ mod link_ops;
 mod rules;
 mod scanner;
 mod store;
+mod win32_path;
 
 use dpi::s;
 use link_ops::LinkType;
@@ -20,6 +21,9 @@ use std::sync::{Arc, Mutex};
 // ============================================================
 
 const WM_DROPFILES: u32 = 0x0233;
+const WM_COPYGLOBALDATA: u32 = 0x0049;
+const WM_COPYDATA: u32 = 0x004A;
+const MSGFLT_ALLOW: u32 = 1;
 const WS_EX_ACCEPTFILES: u32 = 0x10;
 const GWLP_WNDPROC: i32 = -4;
 const WM_SIZE: u32 = 0x0005;
@@ -45,6 +49,12 @@ extern "system" {
     fn MoveWindow(hwnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn GetClientRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
     fn InvalidateRect(hwnd: isize, rect: *const u8, erase: i32) -> i32;
+    fn ChangeWindowMessageFilterEx(
+        hwnd: isize,
+        message: u32,
+        action: u32,
+        change_filter_struct: *mut u8,
+    ) -> i32;
 }
 
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -214,8 +224,8 @@ struct Controls {
     btn_refresh: nwg::Button,
     btn_delete: nwg::Button,
     btn_open_link: nwg::Button,
-    btn_open_target: nwg::Button,
-    btn_open_toml: nwg::Button,
+    btn_open_mapping: nwg::Button,
+    btn_delete_link: nwg::Button,
     lbl_manage_status: nwg::Label,
 
     // Tab 3: Scan
@@ -241,7 +251,7 @@ struct Controls {
     loaded_rules: RefCell<Vec<rules::RuleEntry>>,
     rules_updating: Cell<bool>,
     scan_results: RefCell<Vec<scanner::ScanResult>>,
-    scan_cancel: Arc<AtomicBool>,
+    scan_cancel: RefCell<Option<Arc<AtomicBool>>>,
     scan_receiver: RefCell<Option<std::sync::mpsc::Receiver<scanner::ScanMessage>>>,
     scanning: Cell<bool>,
     manage_sort_col: Cell<usize>,
@@ -264,8 +274,8 @@ struct Handles {
     btn_refresh: nwg::ControlHandle,
     btn_delete: nwg::ControlHandle,
     btn_open_link: nwg::ControlHandle,
-    btn_open_target: nwg::ControlHandle,
-    btn_open_toml: nwg::ControlHandle,
+    btn_open_mapping: nwg::ControlHandle,
+    btn_delete_link: nwg::ControlHandle,
     btn_browse_scan: nwg::ControlHandle,
     btn_scan: nwg::ControlHandle,
     btn_scan_cancel: nwg::ControlHandle,
@@ -302,6 +312,7 @@ const INPUT_H: i32 = 26;
 const LBL_H: i32 = 22;
 const ROW_GAP: i32 = 8;
 const TAB_BTN_H: i32 = 32;
+const LIST_TEXT_CAPACITY: usize = 32768;
 
 fn build_and_run() {
     let init_w = s(760);
@@ -474,10 +485,10 @@ fn build_and_run() {
         .text(
             "说明：\r\n\
              • 符号链接 — 类似快捷方式但对程序透明，支持文件和目录，可跨卷（推荐）\r\n\
-             • Junction — 将一个目录映射到另一个位置（仅目录，不可跨卷）\r\n\
+             • Junction — 将一个目录映射到另一个位置（仅目录，支持跨本地卷，不支持 UNC）\r\n\
              • 硬链接 — 同一文件的多个目录入口，仅限同一 NTFS 卷内的文件\r\n\
              • 规则集 — 加载第三方规则快速选择常见缓存/日志目录进行链接\r\n\r\n\
-             创建的链接会自动记录到映射文件，重装系统后可通过「管理链接」页查看",
+             创建的链接会自动记录到映射文件；映射文件默认位于 %APPDATA%，重装前请备份",
         )
         .parent(&frame_create)
         .build(&mut lbl_hints)
@@ -524,6 +535,18 @@ fn build_and_run() {
         width: Some(s(70)),
         text: Some("状态".to_string()),
     });
+    list_manage.insert_column(nwg::InsertListViewColumn {
+        index: Some(4),
+        fmt: None,
+        width: Some(s(140)),
+        text: Some("备注".to_string()),
+    });
+    list_manage.insert_column(nwg::InsertListViewColumn {
+        index: Some(5),
+        fmt: None,
+        width: Some(s(150)),
+        text: Some("创建时间".to_string()),
+    });
 
     let mut btn_refresh = nwg::Button::default();
     nwg::Button::builder()
@@ -546,18 +569,18 @@ fn build_and_run() {
         .build(&mut btn_open_link)
         .unwrap();
 
-    let mut btn_open_target = nwg::Button::default();
+    let mut btn_open_mapping = nwg::Button::default();
     nwg::Button::builder()
         .text("映射目录")
         .parent(&frame_manage)
-        .build(&mut btn_open_target)
+        .build(&mut btn_open_mapping)
         .unwrap();
 
-    let mut btn_open_toml = nwg::Button::default();
+    let mut btn_delete_link = nwg::Button::default();
     nwg::Button::builder()
         .text("删除链接【慎！】")
         .parent(&frame_manage)
-        .build(&mut btn_open_toml)
+        .build(&mut btn_delete_link)
         .unwrap();
 
     let mut lbl_manage_status = nwg::Label::default();
@@ -702,8 +725,8 @@ fn build_and_run() {
         btn_refresh: btn_refresh.handle,
         btn_delete: btn_delete.handle,
         btn_open_link: btn_open_link.handle,
-        btn_open_target: btn_open_target.handle,
-        btn_open_toml: btn_open_toml.handle,
+        btn_open_mapping: btn_open_mapping.handle,
+        btn_delete_link: btn_delete_link.handle,
         btn_browse_scan: btn_browse_scan.handle,
         btn_scan: btn_scan.handle,
         btn_scan_cancel: btn_scan_cancel.handle,
@@ -744,8 +767,8 @@ fn build_and_run() {
         btn_refresh,
         btn_delete,
         btn_open_link,
-        btn_open_target,
-        btn_open_toml,
+        btn_open_mapping,
+        btn_delete_link,
         lbl_manage_status,
         lbl_scan_path,
         txt_scan_path,
@@ -765,7 +788,7 @@ fn build_and_run() {
         loaded_rules: RefCell::new(Vec::new()),
         rules_updating: Cell::new(false),
         scan_results: RefCell::new(Vec::new()),
-        scan_cancel: Arc::new(AtomicBool::new(false)),
+        scan_cancel: RefCell::new(None),
         scan_receiver: RefCell::new(None),
         scanning: Cell::new(false),
         manage_sort_col: Cell::new(0),
@@ -802,9 +825,9 @@ fn build_and_run() {
                     on_remove_record(&c);
                 } else if handle == h.btn_open_link {
                     on_open_link_dir(&c);
-                } else if handle == h.btn_open_target {
+                } else if handle == h.btn_open_mapping {
                     on_open_mapping_dir();
-                } else if handle == h.btn_open_toml {
+                } else if handle == h.btn_delete_link {
                     on_delete_link_dangerous(&c);
                 } else if handle == h.btn_browse_scan {
                     on_browse_scan(&c);
@@ -842,7 +865,9 @@ fn build_and_run() {
                 }
             }
             nwg::Event::OnWindowClose => {
-                c.scan_cancel.store(true, Ordering::Relaxed);
+                if let Some(cancel) = c.scan_cancel.borrow().as_ref() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 nwg::stop_thread_dispatch();
             }
             _ => {}
@@ -859,6 +884,9 @@ fn build_and_run() {
         }
         let hwnd = ctrl.window.handle.hwnd().unwrap() as isize;
         unsafe {
+            for message in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+                ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, std::ptr::null_mut());
+            }
             let orig =
                 SetWindowLongPtrW(hwnd, GWLP_WNDPROC, custom_wndproc as *const () as isize);
             ORIG_WNDPROC.store(orig, Ordering::Relaxed);
@@ -889,6 +917,10 @@ fn build_and_run() {
 
 fn switch_tab(c: &Controls, idx: usize) {
     c.active_tab.set(idx);
+
+    if idx == 1 {
+        on_refresh_manage(c);
+    }
 
     c.btn_tab0.set_text(&tab_btn_text(0, idx));
     c.btn_tab1.set_text(&tab_btn_text(1, idx));
@@ -976,7 +1008,13 @@ fn do_layout(c: &Controls) {
         let note_w = (x + content_w) - note_x;
 
         move_ctrl(&c.lbl_type.handle, x, y + s(2), type_lbl_w, lbl_h);
-        move_ctrl(&c.combo_type.handle, x + type_lbl_w + gap, y, combo_w, input_h);
+        move_ctrl(
+            &c.combo_type.handle,
+            x + type_lbl_w + gap,
+            y,
+            combo_w,
+            combo_drop_h,
+        );
         move_ctrl(
             &c.lbl_note.handle,
             note_x - note_lbl_w - gap,
@@ -1025,9 +1063,9 @@ fn do_layout(c: &Controls) {
         bx += s(80) + mgmt_gap;
         move_ctrl(&c.btn_open_link.handle, bx, y, s(80), btn_h);
         bx += s(80) + mgmt_gap;
-        move_ctrl(&c.btn_open_target.handle, bx, y, s(80), btn_h);
+        move_ctrl(&c.btn_open_mapping.handle, bx, y, s(80), btn_h);
         bx += s(80) + mgmt_gap;
-        move_ctrl(&c.btn_open_toml.handle, bx, y, s(130), btn_h);
+        move_ctrl(&c.btn_delete_link.handle, bx, y, s(130), btn_h);
         y += btn_h + gap;
 
         move_ctrl(&c.lbl_manage_status.handle, x, y, content_w, lbl_h);
@@ -1086,8 +1124,8 @@ fn do_layout(c: &Controls) {
 fn on_browse_source(c: &Controls) {
     let mut dialog = nwg::FileDialog::default();
     nwg::FileDialog::builder()
-        .title("选择链接位置 (源路径)")
-        .action(nwg::FileDialogAction::OpenDirectory)
+        .title("选择或输入要创建的链接路径")
+        .action(nwg::FileDialogAction::Save)
         .build(&mut dialog)
         .unwrap();
     if dialog.run(Some(&c.window)) {
@@ -1098,10 +1136,14 @@ fn on_browse_source(c: &Controls) {
 }
 
 fn on_browse_target(c: &Controls) {
+    let action = match selected_link_type(c) {
+        LinkType::SymbolicFile | LinkType::HardLink => nwg::FileDialogAction::Open,
+        LinkType::SymbolicDir | LinkType::Junction => nwg::FileDialogAction::OpenDirectory,
+    };
     let mut dialog = nwg::FileDialog::default();
     nwg::FileDialog::builder()
         .title("选择实际目标位置")
-        .action(nwg::FileDialogAction::OpenDirectory)
+        .action(action)
         .build(&mut dialog)
         .unwrap();
     if dialog.run(Some(&c.window)) {
@@ -1122,32 +1164,54 @@ fn selected_link_type(c: &Controls) -> LinkType {
 }
 
 fn on_create_link(c: &Controls) {
-    let source = c.txt_source.text();
-    let target = c.txt_target.text();
+    let source_text = c.txt_source.text();
+    let target_text = c.txt_target.text();
+    let source = source_text.trim();
+    let target = target_text.trim();
 
-    if source.trim().is_empty() || target.trim().is_empty() {
-        c.lbl_create_status
-            .set_text("错误：请填写源路径和目标路径");
+    if source.is_empty() || target.is_empty() {
+        c.lbl_create_status.set_text("错误：请填写源路径和目标路径");
         return;
     }
 
     let lt = selected_link_type(c);
-
-    if !link_ops::path_exists(target.trim()) {
+    if !link_ops::path_exists(target) {
         c.lbl_create_status.set_text("错误：目标路径不存在");
         return;
     }
 
-    if link_ops::path_exists(source.trim()) {
-        c.lbl_create_status
-            .set_text("错误：源路径已存在。为避免覆盖现有目录/链接，请先手动清理后再创建");
+    match lt {
+        LinkType::SymbolicDir | LinkType::Junction if !link_ops::is_directory(target) => {
+            c.lbl_create_status.set_text("错误：当前链接类型要求目标是目录");
+            return;
+        }
+        LinkType::SymbolicFile | LinkType::HardLink if link_ops::is_directory(target) => {
+            c.lbl_create_status.set_text("错误：当前链接类型要求目标是文件");
+            return;
+        }
+        _ => {}
+    }
+
+    if lt == LinkType::HardLink {
+        if !scanner::is_ntfs(target) {
+            c.lbl_create_status.set_text("错误：硬链接目标必须位于 NTFS 卷");
+            return;
+        }
+        if !scanner::same_volume(source, target) {
+            c.lbl_create_status.set_text("错误：硬链接的链接路径与目标文件必须位于同一卷");
+            return;
+        }
+    }
+
+    if link_ops::path_exists(source) {
+        c.lbl_create_status.set_text("错误：源路径已存在。为避免覆盖现有目录/链接，请先手动清理后再创建");
         return;
     }
 
-    match link_ops::create_link(source.trim(), target.trim(), lt) {
+    match link_ops::create_link(source, target, lt) {
         Ok(()) => {
             let note = c.txt_note.text();
-            let mut entry = store::LinkEntry::new(source.trim(), target.trim(), lt);
+            let mut entry = store::LinkEntry::new(source, target, lt);
             entry.note = note;
             match store::add_entry(entry) {
                 Ok(()) => {
@@ -1155,30 +1219,40 @@ fn on_create_link(c: &Controls) {
                         "成功创建 {} 并已保存到映射文件",
                         lt.display_name()
                     ));
+                    on_refresh_manage(c);
                 }
-                Err(e) => {
-                    c.lbl_create_status
-                        .set_text(&format!("链接已创建，但保存映射失败: {}", e));
-                }
+                Err(e) => c.lbl_create_status.set_text(&format!("链接已创建，但保存映射失败: {}", e)),
             }
             c.txt_source.set_text("");
             c.txt_target.set_text("");
             c.txt_note.set_text("");
         }
-        Err(e) => {
-            c.lbl_create_status
-                .set_text(&format!("创建失败: {}", e));
-        }
+        Err(e) => c.lbl_create_status.set_text(&format!("创建失败: {}", e)),
     }
 }
 
 fn on_drop_notice(c: &Controls) {
     if let Ok(mut paths) = DROPPED_PATHS.lock() {
-        if let Some(first) = paths.first() {
-            c.txt_source.set_text(first);
-            if paths.len() > 1 {
-                c.txt_target.set_text(&paths[1]);
+        match c.active_tab.get() {
+            0 => {
+                if let Some(first) = paths.first() {
+                    c.txt_source.set_text(first);
+                    if paths.len() > 1 {
+                        c.txt_target.set_text(&paths[1]);
+                    }
+                }
             }
+            1 => c.lbl_manage_status.set_text("管理链接页不处理拖放；请切换到创建或扫描页"),
+            2 => {
+                if let Some(first) = paths.first() {
+                    if link_ops::is_directory(first) {
+                        c.txt_scan_path.set_text(first);
+                    } else {
+                        c.lbl_scan_status.set_text("扫描路径必须是目录");
+                    }
+                }
+            }
+            _ => {}
         }
         paths.clear();
     }
@@ -1222,6 +1296,7 @@ fn on_load_rules(c: &Controls) {
 
             repopulate_rule_items(c);
             c.combo_rule_item.set_enabled(true);
+            on_rule_item_selected(c);
 
             c.btn_load_rules
                 .set_text(&format!("已加载 {} 条", count));
@@ -1259,6 +1334,7 @@ fn on_rule_category_changed(c: &Controls) {
         return;
     }
     repopulate_rule_items(c);
+    on_rule_item_selected(c);
 }
 
 fn on_rule_item_selected(c: &Controls) {
@@ -1316,51 +1392,62 @@ fn on_open_rules_url() {
 // Event Handlers — Tab 2: Manage
 // ============================================================
 
+fn entry_status(entry: &store::LinkEntry) -> &'static str {
+    let Some(expected) = entry.parsed_link_type() else {
+        return "未知类型";
+    };
+
+    match expected {
+        LinkType::HardLink => {
+            if !link_ops::path_exists(&entry.link_path) {
+                "断裂"
+            } else if link_ops::is_reparse_point(&entry.link_path) || link_ops::is_directory(&entry.link_path) {
+                "类型不符"
+            } else {
+                "有效"
+            }
+        }
+        LinkType::Junction | LinkType::SymbolicDir | LinkType::SymbolicFile => {
+            if !link_ops::is_reparse_point(&entry.link_path) {
+                return if link_ops::path_exists(&entry.link_path) { "类型不符" } else { "断裂" };
+            }
+            match link_ops::read_reparse_target(&entry.link_path) {
+                Ok((_target, actual)) if actual != expected => "类型不符",
+                Ok((target, _)) => {
+                    if link_ops::target_exists_for_link(&entry.link_path, &target) { "有效" } else { "目标丢失" }
+                }
+                Err(_) => "读取失败",
+            }
+        }
+    }
+}
+
+fn insert_manage_row(c: &Controls, index: usize, entry: &store::LinkEntry) {
+    let type_name = entry.parsed_link_type().map(|t| t.display_name()).unwrap_or("未知");
+    let values = [
+        entry.link_path.clone(),
+        entry.target_path.clone(),
+        type_name.to_string(),
+        entry_status(entry).to_string(),
+        entry.note.clone(),
+        entry.created_at.clone(),
+    ];
+    for (column, text) in values.into_iter().enumerate() {
+        c.list_manage.insert_item(nwg::InsertListViewItem {
+            index: Some(index as i32),
+            column_index: column as i32,
+            text: Some(text),
+            image: None,
+        });
+    }
+}
+
 fn on_refresh_manage(c: &Controls) {
     c.list_manage.clear();
     match store::load() {
         Ok(store) => {
             for (i, entry) in store.link.iter().enumerate() {
-                let status = if link_ops::is_reparse_point(&entry.link_path)
-                    || link_ops::path_exists(&entry.link_path)
-                {
-                    if link_ops::path_exists(&entry.target_path) {
-                        "有效"
-                    } else {
-                        "目标丢失"
-                    }
-                } else {
-                    "断裂"
-                };
-                let type_name = entry
-                    .parsed_link_type()
-                    .map(|t| t.display_name())
-                    .unwrap_or("未知");
-
-                c.list_manage.insert_item(nwg::InsertListViewItem {
-                    index: Some(i as i32),
-                    column_index: 0,
-                    text: Some(entry.link_path.clone()),
-                    image: None,
-                });
-                c.list_manage.insert_item(nwg::InsertListViewItem {
-                    index: Some(i as i32),
-                    column_index: 1,
-                    text: Some(entry.target_path.clone()),
-                    image: None,
-                });
-                c.list_manage.insert_item(nwg::InsertListViewItem {
-                    index: Some(i as i32),
-                    column_index: 2,
-                    text: Some(type_name.to_string()),
-                    image: None,
-                });
-                c.list_manage.insert_item(nwg::InsertListViewItem {
-                    index: Some(i as i32),
-                    column_index: 3,
-                    text: Some(status.to_string()),
-                    image: None,
-                });
+                insert_manage_row(c, i, entry);
             }
             c.lbl_manage_status.set_text(&format!(
                 "共 {} 条记录  |  映射文件: {}",
@@ -1368,10 +1455,7 @@ fn on_refresh_manage(c: &Controls) {
                 store::store_file_path()
             ));
         }
-        Err(e) => {
-            c.lbl_manage_status
-                .set_text(&format!("加载映射文件失败: {}", e));
-        }
+        Err(e) => c.lbl_manage_status.set_text(&format!("加载映射文件失败: {}", e)),
     }
 }
 
@@ -1379,7 +1463,7 @@ fn get_selected_manage_row(c: &Controls) -> Option<usize> {
     let count = c.list_manage.len();
     for i in 0..count {
         if c.list_manage
-            .item(i, 0, 512)
+            .item(i, 0, LIST_TEXT_CAPACITY)
             .map(|it| it.selected)
             .unwrap_or(false)
         {
@@ -1399,7 +1483,7 @@ fn on_remove_record(c: &Controls) {
         }
     };
 
-    let link_path = match c.list_manage.item(row, 0, 512) {
+    let link_path = match c.list_manage.item(row, 0, LIST_TEXT_CAPACITY) {
         Some(item) => item.text,
         None => return,
     };
@@ -1419,7 +1503,7 @@ fn on_remove_record(c: &Controls) {
 
 fn on_open_link_dir(c: &Controls) {
     if let Some(row) = get_selected_manage_row(c) {
-        if let Some(item) = c.list_manage.item(row, 0, 512) {
+        if let Some(item) = c.list_manage.item(row, 0, LIST_TEXT_CAPACITY) {
             shell_open_dir(&item.text);
         }
     }
@@ -1441,14 +1525,14 @@ fn on_delete_link_dangerous(c: &Controls) {
         }
     };
 
-    let link_path = match c.list_manage.item(row, 0, 512) {
+    let link_path = match c.list_manage.item(row, 0, LIST_TEXT_CAPACITY) {
         Some(item) => item.text,
         None => return,
     };
 
     let target_path = c
         .list_manage
-        .item(row, 1, 512)
+        .item(row, 1, LIST_TEXT_CAPACITY)
         .map(|it| it.text)
         .unwrap_or_default();
 
@@ -1553,64 +1637,27 @@ fn on_manage_sort(c: &Controls, col: usize) {
     }
     let asc = c.manage_sort_asc.get();
 
-    // Read store, sort, repopulate
     let store_data = match store::load() {
         Ok(s) => s,
         Err(_) => return,
     };
-    let mut entries: Vec<_> = store_data.link.iter().enumerate().collect();
+    let mut entries: Vec<_> = store_data.link.iter().collect();
     entries.sort_by(|a, b| {
         let cmp = match col {
-            0 => a.1.link_path.to_lowercase().cmp(&b.1.link_path.to_lowercase()),
-            1 => a.1.target_path.to_lowercase().cmp(&b.1.target_path.to_lowercase()),
-            2 => a.1.link_type.cmp(&b.1.link_type),
+            0 => a.link_path.to_lowercase().cmp(&b.link_path.to_lowercase()),
+            1 => a.target_path.to_lowercase().cmp(&b.target_path.to_lowercase()),
+            2 => a.link_type.cmp(&b.link_type),
+            3 => entry_status(a).cmp(entry_status(b)),
+            4 => a.note.to_lowercase().cmp(&b.note.to_lowercase()),
+            5 => a.created_at.cmp(&b.created_at),
             _ => std::cmp::Ordering::Equal,
         };
         if asc { cmp } else { cmp.reverse() }
     });
 
     c.list_manage.clear();
-    for (i, (_, entry)) in entries.iter().enumerate() {
-        let status = if link_ops::is_reparse_point(&entry.link_path)
-            || link_ops::path_exists(&entry.link_path)
-        {
-            if link_ops::path_exists(&entry.target_path) {
-                "有效"
-            } else {
-                "目标丢失"
-            }
-        } else {
-            "断裂"
-        };
-        let type_name = entry
-            .parsed_link_type()
-            .map(|t| t.display_name())
-            .unwrap_or("未知");
-
-        c.list_manage.insert_item(nwg::InsertListViewItem {
-            index: Some(i as i32),
-            column_index: 0,
-            text: Some(entry.link_path.clone()),
-            image: None,
-        });
-        c.list_manage.insert_item(nwg::InsertListViewItem {
-            index: Some(i as i32),
-            column_index: 1,
-            text: Some(entry.target_path.clone()),
-            image: None,
-        });
-        c.list_manage.insert_item(nwg::InsertListViewItem {
-            index: Some(i as i32),
-            column_index: 2,
-            text: Some(type_name.to_string()),
-            image: None,
-        });
-        c.list_manage.insert_item(nwg::InsertListViewItem {
-            index: Some(i as i32),
-            column_index: 3,
-            text: Some(status.to_string()),
-            image: None,
-        });
+    for (i, entry) in entries.into_iter().enumerate() {
+        insert_manage_row(c, i, entry);
     }
 }
 
@@ -1645,12 +1692,7 @@ fn on_start_scan(c: &Controls) {
     }
 
     if !scanner::is_ntfs(scan_path.trim()) {
-        let fs_name = scanner::get_volume_fs_name(scan_path.trim())
-            .unwrap_or_else(|| "未知".to_string());
-        c.lbl_scan_status.set_text(&format!(
-            "警告：该路径所在卷为 {} 文件系统，符号链接/硬链接仅 NTFS 支持",
-            fs_name
-        ));
+        let fs_name = scanner::get_volume_fs_name(scan_path.trim()).unwrap_or_else(|| "未知".to_string());
         let params = nwg::MessageParams {
             title: "非 NTFS 卷",
             content: &format!(
@@ -1669,7 +1711,8 @@ fn on_start_scan(c: &Controls) {
     }
 
     c.scanning.set(true);
-    c.scan_cancel.store(false, Ordering::Relaxed);
+    let cancel = Arc::new(AtomicBool::new(false));
+    *c.scan_cancel.borrow_mut() = Some(Arc::clone(&cancel));
     c.list_scan.clear();
     c.scan_results.borrow_mut().clear();
     c.lbl_scan_status.set_text("正在扫描...");
@@ -1681,22 +1724,18 @@ fn on_start_scan(c: &Controls) {
     let (tx, rx) = std::sync::mpsc::channel();
     *c.scan_receiver.borrow_mut() = Some(rx);
 
-    let cancel = Arc::clone(&c.scan_cancel);
-    let sender = c.scan_notice.sender();
+    let notice = c.scan_notice.sender();
     let path = scan_path.trim().to_string();
-
     std::thread::spawn(move || {
-        scanner::scan_directory(&path, scan_symlinks, scan_junctions, scan_hardlinks, tx, cancel);
-        sender.notice();
-    });
-
-    let poll_sender = c.scan_notice.sender();
-    let poll_cancel = Arc::clone(&c.scan_cancel);
-    std::thread::spawn(move || {
-        while !poll_cancel.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            poll_sender.notice();
-        }
+        scanner::scan_directory(
+            &path,
+            scan_symlinks,
+            scan_junctions,
+            scan_hardlinks,
+            tx,
+            cancel,
+            move || notice.notice(),
+        );
     });
 }
 
@@ -1704,56 +1743,73 @@ fn on_cancel_scan(c: &Controls) {
     if !c.scanning.get() {
         return;
     }
-    c.scan_cancel.store(true, Ordering::Relaxed);
-    c.scanning.set(false);
+    if let Some(cancel) = c.scan_cancel.borrow().as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+    }
     let count = c.scan_results.borrow().len();
-    c.lbl_scan_status.set_text(&format!("已取消扫描（已发现 {} 个链接）", count));
+    c.lbl_scan_status.set_text(&format!("正在取消扫描...（已发现 {} 个链接）", count));
 }
 
 fn on_scan_notice(c: &Controls) {
-    let rx_ref = c.scan_receiver.borrow();
-    if let Some(rx) = rx_ref.as_ref() {
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                scanner::ScanMessage::Found(result) => {
-                    let idx = c.scan_results.borrow().len();
-                    let type_name = result.link_type.display_name();
+    const MAX_MESSAGES_PER_TICK: usize = 200;
+    let mut processed = 0usize;
 
-                    c.list_scan.insert_item(nwg::InsertListViewItem {
-                        index: Some(idx as i32),
-                        column_index: 0,
-                        text: Some(result.link_path.clone()),
-                        image: None,
-                    });
-                    c.list_scan.insert_item(nwg::InsertListViewItem {
-                        index: Some(idx as i32),
-                        column_index: 1,
-                        text: Some(result.target_path.clone()),
-                        image: None,
-                    });
-                    c.list_scan.insert_item(nwg::InsertListViewItem {
-                        index: Some(idx as i32),
-                        column_index: 2,
-                        text: Some(type_name.to_string()),
-                        image: None,
-                    });
+    {
+        let rx_ref = c.scan_receiver.borrow();
+        if let Some(rx) = rx_ref.as_ref() {
+            while processed < MAX_MESSAGES_PER_TICK {
+                let msg = match rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                };
+                processed += 1;
 
-                    c.scan_results.borrow_mut().push(result);
-                }
-                scanner::ScanMessage::Progress(msg) => {
-                    c.lbl_scan_status.set_text(&msg);
-                }
-                scanner::ScanMessage::Done(count) => {
-                    c.scanning.set(false);
-                    c.scan_cancel.store(true, Ordering::Relaxed);
-                    c.lbl_scan_status
-                        .set_text(&format!("扫描完成，共发现 {} 个链接", count));
-                }
-                scanner::ScanMessage::Error(msg) => {
-                    c.lbl_scan_status.set_text(&format!("扫描错误: {}", msg));
+                match msg {
+                    scanner::ScanMessage::Found(result) => {
+                        let idx = c.scan_results.borrow().len();
+                        let type_name = result.link_type.display_name();
+                        c.list_scan.insert_item(nwg::InsertListViewItem {
+                            index: Some(idx as i32),
+                            column_index: 0,
+                            text: Some(result.link_path.clone()),
+                            image: None,
+                        });
+                        c.list_scan.insert_item(nwg::InsertListViewItem {
+                            index: Some(idx as i32),
+                            column_index: 1,
+                            text: Some(result.target_path.clone()),
+                            image: None,
+                        });
+                        c.list_scan.insert_item(nwg::InsertListViewItem {
+                            index: Some(idx as i32),
+                            column_index: 2,
+                            text: Some(type_name.to_string()),
+                            image: None,
+                        });
+                        c.scan_results.borrow_mut().push(result);
+                    }
+                    scanner::ScanMessage::Progress(msg) => c.lbl_scan_status.set_text(&msg),
+                    scanner::ScanMessage::Done { count, cancelled } => {
+                        c.scanning.set(false);
+                        c.scan_cancel.borrow_mut().take();
+                        if cancelled {
+                            c.lbl_scan_status.set_text(&format!("已取消扫描（共发现 {} 个链接）", count));
+                        } else {
+                            c.lbl_scan_status.set_text(&format!("扫描完成，共发现 {} 个链接", count));
+                        }
+                    }
+                    scanner::ScanMessage::Error(msg) => {
+                        c.scanning.set(false);
+                        c.scan_cancel.borrow_mut().take();
+                        c.lbl_scan_status.set_text(&format!("扫描错误: {}", msg));
+                    }
                 }
             }
         }
+    }
+
+    if processed == MAX_MESSAGES_PER_TICK {
+        c.scan_notice.sender().notice();
     }
 }
 
@@ -1769,7 +1825,7 @@ fn on_import_scan(c: &Controls) {
     let count = c.list_scan.len();
     for i in 0..count {
         if c.list_scan
-            .item(i, 0, 512)
+            .item(i, 0, LIST_TEXT_CAPACITY)
             .map(|it| it.selected)
             .unwrap_or(false)
         {
@@ -1792,6 +1848,7 @@ fn on_import_scan(c: &Controls) {
                 "已导入 {} 条记录到映射文件（跳过已存在的）",
                 added
             ));
+            on_refresh_manage(c);
         }
         Err(e) => {
             c.lbl_scan_status

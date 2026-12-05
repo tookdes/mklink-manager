@@ -3,6 +3,8 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+use crate::win32_path::{to_wide, to_wide_api};
+
 // --- Win32 FFI declarations ---
 
 #[link(name = "kernel32")]
@@ -66,18 +68,9 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
 
 const FSCTL_SET_REPARSE_POINT: u32 = 0x000900A4;
-const FSCTL_DELETE_REPARSE_POINT: u32 = 0x000900AC;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
 
 const INVALID_HANDLE_VALUE: isize = -1;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
-fn to_wide_path(p: &Path) -> Vec<u16> {
-    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkType {
@@ -127,7 +120,7 @@ pub fn create_link(link_path: &str, target_path: &str, link_type: LinkType) -> i
 }
 
 fn create_symbolic_link(link_path: &str, target_path: &str, is_dir: bool) -> io::Result<()> {
-    let link_w = to_wide(link_path);
+    let link_w = to_wide_api(link_path);
     let target_w = to_wide(target_path);
     let mut flags = if is_dir {
         SYMBOLIC_LINK_FLAG_DIRECTORY
@@ -139,8 +132,9 @@ fn create_symbolic_link(link_path: &str, target_path: &str, is_dir: bool) -> io:
     let result = unsafe { CreateSymbolicLinkW(link_w.as_ptr(), target_w.as_ptr(), flags) };
     if result == 0 {
         let err = unsafe { GetLastError() };
-        if err == 1314 {
-            // ERROR_PRIVILEGE_NOT_HELD — retry without unprivileged flag
+        if err == 87 {
+            // ERROR_INVALID_PARAMETER — older Windows versions do not understand
+            // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE.
             let flags2 = if is_dir {
                 SYMBOLIC_LINK_FLAG_DIRECTORY
             } else {
@@ -159,8 +153,8 @@ fn create_symbolic_link(link_path: &str, target_path: &str, is_dir: bool) -> io:
 }
 
 fn create_hard_link(link_path: &str, target_path: &str) -> io::Result<()> {
-    let link_w = to_wide(link_path);
-    let target_w = to_wide(target_path);
+    let link_w = to_wide_api(link_path);
+    let target_w = to_wide_api(target_path);
     let result =
         unsafe { CreateHardLinkW(link_w.as_ptr(), target_w.as_ptr(), std::ptr::null()) };
     if result == 0 {
@@ -169,8 +163,37 @@ fn create_hard_link(link_path: &str, target_path: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn junction_target_names(target_path: &str) -> io::Result<(String, String)> {
+    let target_canon = Path::new(target_path).canonicalize()?;
+    let raw = target_canon.to_string_lossy();
+
+    let print_name = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+
+    if print_name.starts_with(r"\\") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Junction target must be a local path, not a UNC network path",
+        ));
+    }
+
+    let substitute_name = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        format!(r"\??\{}", rest)
+    } else if raw.starts_with(r"\??\") {
+        raw.to_string()
+    } else {
+        format!(r"\??\{}", raw)
+    };
+
+    Ok((substitute_name, print_name))
+}
+
 fn create_junction(link_path: &str, target_path: &str) -> io::Result<()> {
-    // Safety guard: never repurpose an existing directory into a junction.
     if path_exists(link_path) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -178,17 +201,11 @@ fn create_junction(link_path: &str, target_path: &str) -> io::Result<()> {
         ));
     }
 
-    let target_canon = Path::new(target_path)
-        .canonicalize()
-        .unwrap_or_else(|_| Path::new(target_path).to_path_buf());
-    let nt_target = format!("\\??\\{}", target_canon.display());
-
-    // Create the directory for the junction point
-    let link_w = to_wide(link_path);
+    let (substitute_name, print_name) = junction_target_names(target_path)?;
+    let link_w = to_wide_api(link_path);
     let dir_result = unsafe { CreateDirectoryW(link_w.as_ptr(), std::ptr::null()) };
     if dir_result == 0 {
-        let err = unsafe { GetLastError() };
-        return Err(io::Error::from_raw_os_error(err as i32));
+        return Err(io::Error::last_os_error());
     }
 
     let handle = unsafe {
@@ -203,58 +220,62 @@ fn create_junction(link_path: &str, target_path: &str) -> io::Result<()> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        unsafe { RemoveDirectoryW(link_w.as_ptr()); }
+        return Err(err);
     }
 
-    let result = set_junction_reparse_data(handle, &nt_target);
-    unsafe {
-        CloseHandle(handle);
+    let result = set_junction_reparse_data(handle, &substitute_name, &print_name);
+    unsafe { CloseHandle(handle); }
+    if let Err(err) = result {
+        unsafe { RemoveDirectoryW(link_w.as_ptr()); }
+        return Err(err);
     }
-    result
+    Ok(())
 }
 
-fn set_junction_reparse_data(handle: isize, nt_target: &str) -> io::Result<()> {
-    let target_w: Vec<u16> = OsStr::new(nt_target)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let target_byte_len = (target_w.len() - 1) * 2; // exclude null terminator for SubstituteNameLength
-    let print_name_offset = target_w.len() * 2; // after substitute name including null
+fn set_junction_reparse_data(
+    handle: isize,
+    substitute_name: &str,
+    print_name: &str,
+) -> io::Result<()> {
+    let substitute_w: Vec<u16> = OsStr::new(substitute_name).encode_wide().collect();
+    let print_w: Vec<u16> = OsStr::new(print_name).encode_wide().collect();
+    let substitute_byte_len = substitute_w.len() * 2;
+    let print_name_offset = (substitute_w.len() + 1) * 2;
+    let print_byte_len = print_w.len() * 2;
+    let path_buffer_size = (substitute_w.len() + 1 + print_w.len() + 1) * 2;
+    let reparse_data_length = 8 + path_buffer_size;
 
-    // REPARSE_DATA_BUFFER layout for mount points:
-    //   ReparseTag: u32
-    //   ReparseDataLength: u16
-    //   Reserved: u16
-    //   SubstituteNameOffset: u16
-    //   SubstituteNameLength: u16
-    //   PrintNameOffset: u16
-    //   PrintNameLength: u16
-    //   PathBuffer: [u16; ...]
-    let path_buffer_size = (target_w.len() + 1) * 2; // substitute + null + print (empty) + null
-    let reparse_data_length = 8 + path_buffer_size; // 4 x u16 header + path buffer
-    let total_size = 8 + reparse_data_length; // ReparseTag + ReparseDataLength + Reserved + data
+    if reparse_data_length > u16::MAX as usize
+        || substitute_byte_len > u16::MAX as usize
+        || print_name_offset > u16::MAX as usize
+        || print_byte_len > u16::MAX as usize
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Junction target path is too long for a reparse buffer",
+        ));
+    }
 
+    let total_size = 8 + reparse_data_length;
     let mut buffer = vec![0u8; total_size];
-
-    // ReparseTag
     buffer[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-    // ReparseDataLength
     buffer[4..6].copy_from_slice(&(reparse_data_length as u16).to_le_bytes());
-    // Reserved = 0 (already zero)
-    // SubstituteNameOffset = 0
     buffer[8..10].copy_from_slice(&0u16.to_le_bytes());
-    // SubstituteNameLength
-    buffer[10..12].copy_from_slice(&(target_byte_len as u16).to_le_bytes());
-    // PrintNameOffset
+    buffer[10..12].copy_from_slice(&(substitute_byte_len as u16).to_le_bytes());
     buffer[12..14].copy_from_slice(&(print_name_offset as u16).to_le_bytes());
-    // PrintNameLength = 0
-    buffer[14..16].copy_from_slice(&0u16.to_le_bytes());
+    buffer[14..16].copy_from_slice(&(print_byte_len as u16).to_le_bytes());
 
-    // PathBuffer: write substitute name
-    let path_start = 16;
-    for (i, &wc) in target_w.iter().enumerate() {
-        let offset = path_start + i * 2;
-        buffer[offset..offset + 2].copy_from_slice(&wc.to_le_bytes());
+    let mut cursor = 16usize;
+    for &wc in &substitute_w {
+        buffer[cursor..cursor + 2].copy_from_slice(&wc.to_le_bytes());
+        cursor += 2;
+    }
+    cursor += 2;
+    for &wc in &print_w {
+        buffer[cursor..cursor + 2].copy_from_slice(&wc.to_le_bytes());
+        cursor += 2;
     }
 
     let mut bytes_returned: u32 = 0;
@@ -280,7 +301,7 @@ pub fn delete_link(link_path: &str, link_type: LinkType) -> io::Result<()> {
     match link_type {
         LinkType::Junction | LinkType::SymbolicDir => delete_reparse_directory(link_path),
         LinkType::SymbolicFile => {
-            let w = to_wide(link_path);
+            let w = to_wide_api(link_path);
             let result = unsafe { DeleteFileW(w.as_ptr()) };
             if result == 0 {
                 return Err(io::Error::last_os_error());
@@ -288,7 +309,7 @@ pub fn delete_link(link_path: &str, link_type: LinkType) -> io::Result<()> {
             Ok(())
         }
         LinkType::HardLink => {
-            let w = to_wide(link_path);
+            let w = to_wide_api(link_path);
             let result = unsafe { DeleteFileW(w.as_ptr()) };
             if result == 0 {
                 return Err(io::Error::last_os_error());
@@ -299,59 +320,17 @@ pub fn delete_link(link_path: &str, link_type: LinkType) -> io::Result<()> {
 }
 
 fn delete_reparse_directory(link_path: &str) -> io::Result<()> {
-    let link_w = to_wide(link_path);
-
-    let handle = unsafe {
-        CreateFileW(
-            link_w.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            0,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-
-    // Minimal REPARSE_GUID_DATA_BUFFER for deletion
-    let mut buffer = [0u8; 8];
-    buffer[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-
-    let mut bytes_returned: u32 = 0;
-    let result = unsafe {
-        DeviceIoControl(
-            handle,
-            FSCTL_DELETE_REPARSE_POINT,
-            buffer.as_ptr(),
-            8,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        )
-    };
-    unsafe {
-        CloseHandle(handle);
-    }
-    if result == 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // Remove the now-empty directory
+    let link_w = to_wide_api(link_path);
     let result = unsafe { RemoveDirectoryW(link_w.as_ptr()) };
     if result == 0 {
-        // Not fatal — directory may not be empty
-        let _ = io::Error::last_os_error();
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
 /// Check if a path exists and is a reparse point
 pub fn is_reparse_point(path: &str) -> bool {
-    let w = to_wide(path);
+    let w = to_wide_api(path);
     let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         return false;
@@ -360,9 +339,8 @@ pub fn is_reparse_point(path: &str) -> bool {
 }
 
 /// Check if a path is a directory
-#[allow(dead_code)]
 pub fn is_directory(path: &str) -> bool {
-    let w = to_wide(path);
+    let w = to_wide_api(path);
     let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         return false;
@@ -372,14 +350,25 @@ pub fn is_directory(path: &str) -> bool {
 
 /// Check if a path exists at all
 pub fn path_exists(path: &str) -> bool {
-    let w = to_wide(path);
+    let w = to_wide_api(path);
     let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
     attrs != INVALID_FILE_ATTRIBUTES
 }
 
+pub fn target_exists_for_link(link_path: &str, target_path: &str) -> bool {
+    let target = Path::new(target_path);
+    if target.is_absolute() {
+        return path_exists(target_path);
+    }
+    let Some(parent) = Path::new(link_path).parent() else {
+        return false;
+    };
+    path_exists(&parent.join(target).to_string_lossy())
+}
+
 /// Read the reparse point target of a junction or symbolic link directory
 pub fn read_reparse_target(path: &str) -> io::Result<(String, LinkType)> {
-    let w = to_wide(path);
+    let w = to_wide_api(path);
     let handle = unsafe {
         CreateFileW(
             w.as_ptr(),
@@ -418,62 +407,74 @@ pub fn read_reparse_target(path: &str) -> io::Result<(String, LinkType)> {
         return Err(io::Error::last_os_error());
     }
 
-    let reparse_tag = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+    let used = bytes_returned as usize;
+    if used < 8 || used > buffer.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid reparse buffer length"));
+    }
 
+    let data_length = u16::from_le_bytes([buffer[4], buffer[5]]) as usize;
+    let declared_end = 8usize
+        .checked_add(data_length)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid reparse length"))?;
+    if declared_end > used {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Truncated reparse buffer"));
+    }
+
+    fn decode_substitute_name(buffer: &[u8], used: usize, path_base: usize) -> io::Result<String> {
+        if used < path_base || used < 12 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Reparse buffer is too short"));
+        }
+        let sub_offset = u16::from_le_bytes([buffer[8], buffer[9]]) as usize;
+        let sub_length = u16::from_le_bytes([buffer[10], buffer[11]]) as usize;
+        if sub_length % 2 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Reparse target has an odd UTF-16 byte length",
+            ));
+        }
+        let path_start = path_base
+            .checked_add(sub_offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid reparse offset"))?;
+        let path_end = path_start
+            .checked_add(sub_length)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid reparse length"))?;
+        let bytes = buffer.get(path_start..path_end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Reparse target is out of bounds")
+        })?;
+        let wchars: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&wchars))
+    }
+
+    let reparse_tag = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C;
 
     match reparse_tag {
         IO_REPARSE_TAG_MOUNT_POINT => {
-            // SubstituteNameOffset at offset 8, SubstituteNameLength at offset 10
-            let sub_offset =
-                u16::from_le_bytes([buffer[8], buffer[9]]) as usize;
-            let sub_length =
-                u16::from_le_bytes([buffer[10], buffer[11]]) as usize;
-            let path_start = 16 + sub_offset;
-            let path_end = path_start + sub_length;
-            let wchars: Vec<u16> = buffer[path_start..path_end]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let target = String::from_utf16_lossy(&wchars);
-            let target = target
-                .strip_prefix("\\??\\")
-                .unwrap_or(&target)
-                .to_string();
+            if declared_end < 16 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Mount-point reparse buffer is too short"));
+            }
+            let target = decode_substitute_name(&buffer, declared_end, 16)?;
+            let target = target.strip_prefix(r"\??\").unwrap_or(&target).to_string();
             Ok((target, LinkType::Junction))
         }
         IO_REPARSE_TAG_SYMLINK => {
-            // SubstituteNameOffset at offset 8, SubstituteNameLength at offset 10
-            // Flags at offset 16
-            let sub_offset =
-                u16::from_le_bytes([buffer[8], buffer[9]]) as usize;
-            let sub_length =
-                u16::from_le_bytes([buffer[10], buffer[11]]) as usize;
-            let path_start = 20 + sub_offset; // symlink has Flags field at 16..20
-            let path_end = path_start + sub_length;
-            let wchars: Vec<u16> = buffer[path_start..path_end]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let target = String::from_utf16_lossy(&wchars);
-            let target = target
-                .strip_prefix("\\??\\")
-                .unwrap_or(&target)
-                .to_string();
-
-            let attrs = unsafe { GetFileAttributesW(to_wide_path(Path::new(path)).as_ptr()) };
-            let is_dir = attrs != INVALID_FILE_ATTRIBUTES
-                && (attrs & FILE_ATTRIBUTE_DIRECTORY != 0);
-            let lt = if is_dir {
-                LinkType::SymbolicDir
-            } else {
-                LinkType::SymbolicFile
-            };
+            if declared_end < 20 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Symlink reparse buffer is too short"));
+            }
+            let target = decode_substitute_name(&buffer, declared_end, 20)?;
+            let target = target.strip_prefix(r"\??\").unwrap_or(&target).to_string();
+            let attrs_w = to_wide_api(path);
+            let attrs = unsafe { GetFileAttributesW(attrs_w.as_ptr()) };
+            let is_dir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY != 0);
+            let lt = if is_dir { LinkType::SymbolicDir } else { LinkType::SymbolicFile };
             Ok((target, lt))
         }
         _ => Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("Unknown reparse tag: 0x{:08X}", reparse_tag),
+            io::ErrorKind::Unsupported,
+            format!("Unsupported reparse tag: 0x{:08X}", reparse_tag),
         )),
     }
 }

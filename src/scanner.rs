@@ -1,8 +1,10 @@
 use crate::link_ops::{self, LinkType};
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use crate::win32_path::{to_wide, to_wide_api};
+use std::collections::HashSet;
+use std::io;
 use std::path::Path;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 // --- Win32 FFI for directory traversal ---
 
@@ -22,6 +24,7 @@ struct WIN32_FIND_DATAW {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(non_snake_case)]
 struct BY_HANDLE_FILE_INFORMATION {
     dwFileAttributes: u32,
@@ -71,14 +74,8 @@ const INVALID_HANDLE_VALUE: isize = -1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
-#[allow(dead_code)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
 const OPEN_EXISTING: u32 = 3;
 const FILE_SHARE_ALL: u32 = 7;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
 
 /// Returns the filesystem name (e.g. "NTFS", "FAT32") for a given path's root volume
 pub fn get_volume_fs_name(path: &str) -> Option<String> {
@@ -114,6 +111,20 @@ pub fn is_ntfs(path: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn drive_key(path: &str) -> Option<char> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+pub fn same_volume(a: &str, b: &str) -> bool {
+    matches!((drive_key(a), drive_key(b)), (Some(x), Some(y)) if x == y)
+}
+
 fn wchar_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
@@ -131,20 +142,28 @@ pub struct ScanResult {
 pub enum ScanMessage {
     Found(ScanResult),
     Progress(String),
-    Done(usize),
+    Done { count: usize, cancelled: bool },
     Error(String),
 }
 
-pub fn scan_directory(
+pub fn scan_directory<F>(
     root: &str,
     scan_symlinks: bool,
     scan_junctions: bool,
     scan_hardlinks: bool,
     sender: mpsc::Sender<ScanMessage>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+    notify: F,
+) where
+    F: Fn(),
+{
     let _ = sender.send(ScanMessage::Progress(format!("开始扫描: {}", root)));
+    notify();
     let mut count = 0usize;
+    let mut visited_dirs = 0usize;
+    let mut visited = HashSet::new();
+    let mut last_update = Instant::now();
+
     scan_recursive(
         Path::new(root),
         scan_symlinks,
@@ -153,11 +172,18 @@ pub fn scan_directory(
         &sender,
         &cancel,
         &mut count,
+        &mut visited_dirs,
+        &mut visited,
+        &mut last_update,
+        &notify,
     );
-    let _ = sender.send(ScanMessage::Done(count));
+
+    let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let _ = sender.send(ScanMessage::Done { count, cancelled });
+    notify();
 }
 
-fn scan_recursive(
+fn scan_recursive<F>(
     dir: &Path,
     scan_symlinks: bool,
     scan_junctions: bool,
@@ -165,14 +191,28 @@ fn scan_recursive(
     sender: &mpsc::Sender<ScanMessage>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     count: &mut usize,
-) {
+    visited_dirs: &mut usize,
+    visited: &mut HashSet<(u32, u64)>,
+    last_update: &mut Instant,
+    notify: &F,
+) where
+    F: Fn(),
+{
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
 
+    let dir_string = dir.to_string_lossy();
+    if let Some(id) = get_file_id(&dir_string) {
+        if !visited.insert(id) {
+            return;
+        }
+    }
+    *visited_dirs += 1;
+
     let pattern = dir.join("*");
     let pattern_str = pattern.to_string_lossy().to_string();
-    let pattern_w = to_wide(&pattern_str);
+    let pattern_w = to_wide_api(&pattern_str);
 
     let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let handle = unsafe { FindFirstFileW(pattern_w.as_ptr(), &mut find_data) };
@@ -198,31 +238,50 @@ fn scan_recursive(
         let is_dir = find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let is_reparse = find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
 
-        if is_reparse && (scan_symlinks || scan_junctions) {
-            if let Ok((target, lt)) = link_ops::read_reparse_target(&full_path_str) {
-                let should_report = match lt {
-                    LinkType::Junction => scan_junctions,
-                    LinkType::SymbolicDir | LinkType::SymbolicFile => scan_symlinks,
-                    _ => false,
-                };
-                if should_report {
-                    *count += 1;
-                    let _ = sender.send(ScanMessage::Found(ScanResult {
-                        link_path: full_path_str.clone(),
-                        target_path: target,
-                        link_type: lt,
-                    }));
+        if last_update.elapsed() >= Duration::from_millis(200) {
+            let _ = sender.send(ScanMessage::Progress(format!(
+                "正在扫描: {} (已扫描 {} 个目录，已发现 {} 个链接)",
+                full_path_str, visited_dirs, count
+            )));
+            notify();
+            *last_update = Instant::now();
+        }
+
+        if is_reparse {
+            match link_ops::read_reparse_target(&full_path_str) {
+                Ok((target, lt)) => {
+                    let should_report = match lt {
+                        LinkType::Junction => scan_junctions,
+                        LinkType::SymbolicDir | LinkType::SymbolicFile => scan_symlinks,
+                        _ => false,
+                    };
+                    if should_report {
+                        *count += 1;
+                        let _ = sender.send(ScanMessage::Found(ScanResult {
+                            link_path: full_path_str.clone(),
+                            target_path: target,
+                            link_type: lt,
+                        }));
+                    }
                 }
+                Err(err) if is_dir && err.kind() == io::ErrorKind::Unsupported => {
+                    scan_recursive(
+                        &full_path,
+                        scan_symlinks,
+                        scan_junctions,
+                        scan_hardlinks,
+                        sender,
+                        cancel,
+                        count,
+                        visited_dirs,
+                        visited,
+                        last_update,
+                        notify,
+                    );
+                }
+                Err(_) => {}
             }
-            // Don't recurse into reparse points to avoid loops
         } else if is_dir {
-            // Send progress updates periodically
-            if *count % 50 == 0 {
-                let _ = sender.send(ScanMessage::Progress(format!(
-                    "正在扫描: {} (已发现 {} 个链接)",
-                    full_path_str, count
-                )));
-            }
             scan_recursive(
                 &full_path,
                 scan_symlinks,
@@ -231,9 +290,12 @@ fn scan_recursive(
                 sender,
                 cancel,
                 count,
+                visited_dirs,
+                visited,
+                last_update,
+                notify,
             );
-        } else if !is_dir && scan_hardlinks {
-            // Check for hardlinks: nNumberOfLinks > 1
+        } else if scan_hardlinks {
             if let Some(nlinks) = get_file_link_count(&full_path_str) {
                 if nlinks > 1 {
                     *count += 1;
@@ -243,6 +305,8 @@ fn scan_recursive(
                         link_type: LinkType::HardLink,
                     }));
                 }
+            }
+        }
             }
         }
 
@@ -256,8 +320,8 @@ fn scan_recursive(
     }
 }
 
-fn get_file_link_count(path: &str) -> Option<u32> {
-    let w = to_wide(path);
+fn get_file_info(path: &str) -> Option<BY_HANDLE_FILE_INFORMATION> {
+    let w = to_wide_api(path);
     let handle = unsafe {
         CreateFileW(
             w.as_ptr(),
@@ -272,14 +336,20 @@ fn get_file_link_count(path: &str) -> Option<u32> {
     if handle == INVALID_HANDLE_VALUE {
         return None;
     }
+
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let result = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    unsafe {
-        CloseHandle(handle);
-    }
-    if result != 0 {
-        Some(info.nNumberOfLinks)
-    } else {
-        None
-    }
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle); }
+    if ok == 0 { None } else { Some(info) }
+}
+
+fn get_file_link_count(path: &str) -> Option<u32> {
+    get_file_info(path).map(|info| info.nNumberOfLinks)
+}
+
+fn get_file_id(path: &str) -> Option<(u32, u64)> {
+    get_file_info(path).map(|info| {
+        let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        (info.dwVolumeSerialNumber, file_index)
+    })
 }

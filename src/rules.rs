@@ -20,28 +20,31 @@ impl RuleEntry {
 }
 
 pub fn expand_env_vars(path: &str) -> String {
-    let mut result = path.to_string();
-    for var in &[
-        "APPDATA",
-        "LOCALAPPDATA",
-        "USERPROFILE",
-        "PROGRAMDATA",
-        "TEMP",
-        "TMP",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "SYSTEMROOT",
-        "WINDIR",
-        "HOMEDRIVE",
-        "HOMEPATH",
-    ] {
-        let placeholder = format!("%{}%", var);
-        if result.contains(&placeholder) {
-            if let Ok(val) = std::env::var(var) {
-                result = result.replace(&placeholder, &val);
-            }
+    let mut result = String::with_capacity(path.len());
+    let mut rest = path;
+
+    while let Some(start) = rest.find('%') {
+        result.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('%') else {
+            result.push_str(&rest[start..]);
+            return result;
+        };
+
+        let name = &after_start[..end];
+        if name.is_empty() {
+            result.push_str("%%");
+        } else if let Ok(value) = std::env::var(name) {
+            result.push_str(&value);
+        } else {
+            result.push('%');
+            result.push_str(name);
+            result.push('%');
         }
+        rest = &after_start[end + 1..];
     }
+
+    result.push_str(rest);
     result
 }
 
