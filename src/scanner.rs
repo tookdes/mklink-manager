@@ -307,8 +307,6 @@ fn scan_recursive<F>(
                 }
             }
         }
-            }
-        }
 
         if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
             break;
