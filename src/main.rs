@@ -1545,11 +1545,21 @@ fn on_delete_link_dangerous(c: &Controls) {
         None => return,
     };
 
-    let target_path = c
-        .list_manage
-        .item(row, 1, LIST_TEXT_CAPACITY)
-        .map(|it| it.text)
-        .unwrap_or_default();
+    let store_data = match store::load() {
+        Ok(data) => data,
+        Err(e) => {
+            c.lbl_manage_status.set_text(&format!("无法读取映射文件，未删除: {}", e));
+            return;
+        }
+    };
+    let Some(entry) = store_data.link.iter().find(|e| e.link_path == link_path) else {
+        c.lbl_manage_status.set_text("记录已改变，请刷新后重试");
+        return;
+    };
+    let Some(lt) = entry.parsed_link_type() else {
+        c.lbl_manage_status.set_text("未知记录类型，未删除");
+        return;
+    };
 
     let mut msg = format!(
         "⚠ 确定要删除这个链接吗？\n\n\
@@ -1559,18 +1569,14 @@ fn on_delete_link_dangerous(c: &Controls) {
          1. 从磁盘上删除链接本身\n\
          2. 从映射文件中移除记录\n\n\
          目标文件/文件夹不会受影响。",
-        link_path, target_path
+        link_path, entry.target_path
     );
 
-    if let Ok(store_data) = store::load() {
-        if let Some(entry) = store_data.link.iter().find(|e| e.link_path == link_path) {
-            if entry.parsed_link_type() == Some(LinkType::HardLink) {
-                msg.push_str(
-                    "\n\n⚠ 注意：硬链接删除的是“当前路径对应的文件目录项”，\
-                     若这是最后一个链接，文件数据会被真正删除。",
-                );
-            }
-        }
+    if lt == LinkType::HardLink {
+        msg.push_str(
+            "\n\n⚠ 注意：硬链接删除的是“当前路径对应的文件目录项”，\
+             若这是最后一个链接，文件数据会被真正删除。",
+        );
     }
 
     let params = nwg::MessageParams {
@@ -1583,62 +1589,20 @@ fn on_delete_link_dangerous(c: &Controls) {
         return;
     }
 
-    // Actually delete the link from disk, but only when the runtime type matches record type.
-    if let Ok(store_data) = store::load() {
-        if let Some(entry) = store_data.link.iter().find(|e| e.link_path == link_path) {
-            if let Some(lt) = entry.parsed_link_type() {
-                if link_ops::path_exists(&link_path) {
-                    match lt {
-                        LinkType::Junction | LinkType::SymbolicDir | LinkType::SymbolicFile => {
-                            if !link_ops::is_reparse_point(&link_path) {
-                                c.lbl_manage_status.set_text(
-                                    "已拒绝删除：记录类型是链接，但磁盘对象不是重解析点，疑似类型漂移",
-                                );
-                                return;
-                            }
-                            match link_ops::read_reparse_target(&link_path) {
-                                Ok((_target, actual_lt)) if actual_lt == lt => {}
-                                Ok((_target, actual_lt)) => {
-                                    c.lbl_manage_status.set_text(&format!(
-                                        "已拒绝删除：记录类型({}) 与实际类型({})不一致",
-                                        lt.display_name(),
-                                        actual_lt.display_name()
-                                    ));
-                                    return;
-                                }
-                                Err(e) => {
-                                    c.lbl_manage_status
-                                        .set_text(&format!("已拒绝删除：无法读取重解析点信息: {}", e));
-                                    return;
-                                }
-                            }
-                        }
-                        LinkType::HardLink => {}
-                    }
-
-                    match link_ops::delete_link(&link_path, lt) {
-                        Ok(()) => {}
-                        Err(e) => {
-                            c.lbl_manage_status
-                                .set_text(&format!("删除链接失败: {}", e));
-                            return;
-                        }
-                    }
-                }
-            }
+    let removed = match link_ops::delete_recorded_link(&link_path, lt) {
+        Ok(removed) => removed,
+        Err(e) => {
+            c.lbl_manage_status.set_text(&format!("删除失败，已保留映射: {}", e));
+            return;
         }
-    }
-
+    };
     match store::remove_entry(&link_path) {
         Ok(()) => {
-            c.lbl_manage_status
-                .set_text(&format!("已删除链接并移除记录: {}", link_path));
             on_refresh_manage(c);
+            let status = if removed { "已删除链接并移除记录" } else { "链接不存在，仅移除记录" };
+            c.lbl_manage_status.set_text(&format!("{}: {}", status, link_path));
         }
-        Err(e) => {
-            c.lbl_manage_status
-                .set_text(&format!("链接已删除，但移除记录失败: {}", e));
-        }
+        Err(e) => c.lbl_manage_status.set_text(&format!("移除记录失败: {}", e)),
     }
 }
 

@@ -319,6 +319,31 @@ pub fn delete_link(link_path: &str, link_type: LinkType) -> io::Result<()> {
     }
 }
 
+/// Return false only for a genuinely absent entry. Inspection and deletion
+/// errors must keep the mapping so the operation can be retried.
+pub fn delete_recorded_link(path: &str, expected: LinkType) -> io::Result<bool> {
+    let w = to_wide_api(path);
+    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(err) };
+    }
+    let actual = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        read_reparse_target(path)?.1
+    } else if expected == LinkType::HardLink && attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        // A hard link is a normal file name. It may be the last name; the
+        // confirmation dialog explicitly warns about that case.
+        LinkType::HardLink
+    } else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "磁盘对象与记录类型不一致"));
+    };
+    if expected != actual {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "磁盘链接与记录类型不一致"));
+    }
+    delete_link(path, expected)?;
+    Ok(true)
+}
+
 fn delete_reparse_directory(link_path: &str) -> io::Result<()> {
     let link_w = to_wide_api(link_path);
     let result = unsafe { RemoveDirectoryW(link_w.as_ptr()) };
@@ -371,6 +396,18 @@ pub fn target_exists_for_link(link_path: &str, target_path: &str) -> bool {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn non_link_file_is_preserved_for_a_stale_symlink_record() {
+        let temp = std::env::temp_dir().join(format!("mklink-stale-{}", std::process::id()));
+        let _file = std::fs::OpenOptions::new().create_new(true).write(true).open(&temp).unwrap();
+        let path = temp.to_str().unwrap();
+        assert_eq!(delete_recorded_link(path, LinkType::SymbolicFile).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(temp.is_file());
+        drop(_file);
+        std::fs::remove_file(temp.clone()).unwrap();
+        assert!(!delete_recorded_link(path, LinkType::SymbolicFile).unwrap());
+    }
 
     #[test]
     fn relative_target_is_checked_from_link_parent() {
