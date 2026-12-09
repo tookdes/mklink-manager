@@ -1175,17 +1175,22 @@ fn on_create_link(c: &Controls) {
     }
 
     let lt = selected_link_type(c);
-    if !link_ops::path_exists(target) {
+    let target_for_check = match lt {
+        LinkType::SymbolicDir | LinkType::SymbolicFile => link_ops::symlink_target_path(source, target),
+        _ => std::path::PathBuf::from(target),
+    };
+    let target_for_check = target_for_check.to_string_lossy();
+    if !link_ops::path_exists(&target_for_check) {
         c.lbl_create_status.set_text("错误：目标路径不存在");
         return;
     }
 
     match lt {
-        LinkType::SymbolicDir | LinkType::Junction if !link_ops::is_directory(target) => {
+        LinkType::SymbolicDir | LinkType::Junction if !link_ops::is_directory(&target_for_check) => {
             c.lbl_create_status.set_text("错误：当前链接类型要求目标是目录");
             return;
         }
-        LinkType::SymbolicFile | LinkType::HardLink if link_ops::is_directory(target) => {
+        LinkType::SymbolicFile | LinkType::HardLink if link_ops::is_directory(&target_for_check) => {
             c.lbl_create_status.set_text("错误：当前链接类型要求目标是文件");
             return;
         }

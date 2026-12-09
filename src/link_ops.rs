@@ -355,15 +355,29 @@ pub fn path_exists(path: &str) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES
 }
 
+/// A relative symlink target is interpreted from the link's parent, not
+/// from the application's current working directory.
+pub fn symlink_target_path(link_path: &str, target_path: &str) -> std::path::PathBuf {
+    Path::new(link_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(target_path)
+}
+
 pub fn target_exists_for_link(link_path: &str, target_path: &str) -> bool {
-    let target = Path::new(target_path);
-    if target.is_absolute() {
-        return path_exists(target_path);
+    path_exists(&symlink_target_path(link_path, target_path).to_string_lossy())
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn relative_target_is_checked_from_link_parent() {
+        let p = symlink_target_path(r"D:\work\project\config", r"..\shared");
+        assert_eq!(p, Path::new(r"D:\work\project\..\shared"));
+        assert_eq!(symlink_target_path(r"D:\work\link", r"E:\shared"), Path::new(r"E:\shared"));
     }
-    let Some(parent) = Path::new(link_path).parent() else {
-        return false;
-    };
-    path_exists(&parent.join(target).to_string_lossy())
 }
 
 /// Read the reparse point target of a junction or symbolic link directory
